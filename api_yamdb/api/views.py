@@ -1,40 +1,47 @@
-import random
-
-from django.conf import settings
 from django.core.mail import send_mail
 from django.db import IntegrityError
 from django.db.models import Avg
 from django.shortcuts import get_object_or_404
 from django_filters.rest_framework import DjangoFilterBackend
-from rest_framework import (
-    status, viewsets, permissions, filters, mixins
-)
+from rest_framework import filters, mixins, permissions, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.exceptions import ValidationError
-from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework_simplejwt.tokens import AccessToken
 
 from api.filters import TitleFilter
-from api.serializers import (
+from api.utils import generate_confirmation_code, validate_confirmation_code
+from reviews.models import (
+    Category,
+    Comment,
+    Genre,
+    Review,
+    Title,
+    User,
+)
+
+from .permissions import (
+    IsAdmin,
+    IsAdminOrReadOnly,
+    IsAuthorOrModeratorOrAdmin,
+)
+from .serializers import (
     CategorySerializer,
     CommentSerializer,
     GenreSerializer,
-    TitleViewSerializer,
-    TitleCreateUpdateSerializer,
-    ReviewSerializer
-)
-from reviews.models import Category, Genre, Review, Title, User
-from .permissions import IsAdmin, IsAuthorOrModeratorOrAdmin, IsAdminOrReadOnly
-from .serializers import (
+    ReviewSerializer,
     SignupSerializer,
+    TitleCreateUpdateSerializer,
+    TitleViewSerializer,
     TokenObtainSerializer,
+    UserMeSerializer,
     UserSerializer,
-    UserMeSerializer
 )
 
 USERNAME_ERROR_MESSAGE = 'Пользователь с таким username уже есть'
 EMAIL_ERROR_MESSAGE = 'Пользователь с таким email уже есть'
+INVALID_CODE_MESSAGE = 'Неверный код подтверждения'
 
 
 @api_view(['POST'])
@@ -50,30 +57,24 @@ def signup(request):
     except IntegrityError:
         if User.objects.filter(username=username).exists():
             raise ValidationError({'username': [USERNAME_ERROR_MESSAGE]})
-        raise ValidationError({'email': [EMAIL_ERROR_MESSAGE]})
+        if User.objects.filter(email=email).exists():
+            raise ValidationError({'email': [EMAIL_ERROR_MESSAGE]})
+        raise  # не дубликат — отдаём ошибку как есть
 
-    confirmation_code = ''.join(
-        random.choices(
-            settings.CONFIRMATION_CODE_CHARS,
-            k=settings.CONFIRMATION_CODE_LENGTH
-        ))
-    user.confirmation_code = confirmation_code
-    user.save(update_fields=['confirmation_code'])
-
+    code = generate_confirmation_code(user.pk)
     send_mail(
         subject='Код подтверждения YaMDb',
         message=(
-            f'Ваш код подтверждения: {confirmation_code}\n'
+            f'Ваш код подтверждения: {code}\n'
             'Используйте код для получения токена.'
         ),
-        from_email=settings.NOREPLY_EMAIL,
         recipient_list=[email],
         fail_silently=False,
     )
 
     return Response(
         {'email': email, 'username': username},
-        status=status.HTTP_200_OK
+        status=status.HTTP_200_OK,
     )
 
 
@@ -84,38 +85,30 @@ def token_obtain(request):
     serializer.is_valid(raise_exception=True)
 
     username = serializer.validated_data['username']
-    confirmation_code = serializer.validated_data['confirmation_code']
+    code = serializer.validated_data['confirmation_code']
 
     user = get_object_or_404(User, username=username)
-
-    code_ok = (
-        (len(confirmation_code) == settings.CONFIRMATION_CODE_LENGTH)
-        and (confirmation_code == user.confirmation_code))
-
-    if not code_ok:
-        if user.confirmation_code != '':
-            user.confirmation_code = ''
-            user.save(update_fields=['confirmation_code'])
-        raise ValidationError('Неверный код подтверждения:')
+    user_id = validate_confirmation_code(code)
+    if user_id != user.pk:
+        raise ValidationError(INVALID_CODE_MESSAGE)
 
     token = AccessToken.for_user(user)
     return Response({'token': str(token)}, status=status.HTTP_200_OK)
 
 
 class UserViewSet(viewsets.ModelViewSet):
-    queryset = User.objects.all().order_by('username')
+    queryset = User.objects.all()
     serializer_class = UserSerializer
     permission_classes = [IsAdmin]
     lookup_field = 'username'
     filter_backends = [filters.SearchFilter]
     search_fields = ['username', 'email', 'first_name', 'last_name', 'role']
-    http_method_names = ['get', 'patch', 'post', 'head',
-                         'options', 'delete']  # без 'put'
+    http_method_names = ['get', 'patch', 'post', 'head', 'options', 'delete']
 
     @action(
         methods=['GET', 'PATCH'],
         detail=False,
-        url_path=settings.FORBIDDEN_USERNAME,
+        url_path='me',
         permission_classes=[IsAuthenticated],
     )
     def me(self, request):
@@ -136,7 +129,7 @@ class BaseViewSet(
     mixins.ListModelMixin,
     mixins.CreateModelMixin,
     mixins.DestroyModelMixin,
-    viewsets.GenericViewSet
+    viewsets.GenericViewSet,
 ):
     """Базовый вьюсет для CategoryViewSet и GenreViewSet."""
 
@@ -157,9 +150,12 @@ class GenreViewSet(BaseViewSet):
 
 
 class TitleViewSet(viewsets.ModelViewSet):
-    queryset = Title.objects.annotate(
-        rating=Avg('reviews__score')
-    ).order_by(*Title._meta.ordering)
+    queryset = (
+        Title.objects.annotate(rating=Avg('reviews__score'))
+        .select_related('category')
+        .prefetch_related('genre')
+        .order_by(*Title._meta.ordering)
+    )
     filter_backends = (DjangoFilterBackend,)
     filterset_class = TitleFilter
     permission_classes = (IsAdminOrReadOnly,)
@@ -175,7 +171,8 @@ class CommentReviewViewSet(viewsets.ModelViewSet):
     """Базовый вьюсет для CommentViewSet и ReviewViewSet."""
 
     permission_classes = (
-        permissions.IsAuthenticatedOrReadOnly, IsAuthorOrModeratorOrAdmin,
+        permissions.IsAuthenticatedOrReadOnly,
+        IsAuthorOrModeratorOrAdmin,
     )
     http_method_names = ['get', 'post', 'patch', 'delete']
 
@@ -183,24 +180,24 @@ class CommentReviewViewSet(viewsets.ModelViewSet):
 class CommentViewSet(CommentReviewViewSet):
     serializer_class = CommentSerializer
 
-    def get_review(self):
-        return get_object_or_404(Review, pk=self.kwargs['review_id'])
-
     def get_queryset(self):
-        return self.get_review().comments.all()
+        return Comment.objects.filter(
+            review_id=self.kwargs['review_id'],
+        ).select_related('author')
 
     def perform_create(self, serializer):
-        serializer.save(author=self.request.user, review=self.get_review())
+        review = get_object_or_404(Review, pk=self.kwargs['review_id'])
+        serializer.save(author=self.request.user, review=review)
 
 
 class ReviewViewSet(CommentReviewViewSet):
     serializer_class = ReviewSerializer
 
-    def get_title(self):
-        return get_object_or_404(Title, pk=self.kwargs['title_id'])
-
     def get_queryset(self):
-        return self.get_title().reviews.all()
+        return Review.objects.filter(
+            title_id=self.kwargs['title_id'],
+        ).select_related('author')
 
     def perform_create(self, serializer):
-        serializer.save(author=self.request.user, title=self.get_title())
+        title = get_object_or_404(Title, pk=self.kwargs['title_id'])
+        serializer.save(author=self.request.user, title=title)
