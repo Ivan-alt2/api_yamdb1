@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.core.mail import send_mail
 from django.db import IntegrityError
 from django.db.models import Avg
@@ -68,6 +69,7 @@ def signup(request):
             f'Ваш код подтверждения: {code}\n'
             'Используйте код для получения токена.'
         ),
+        from_email=settings.DEFAULT_FROM_EMAIL,
         recipient_list=[email],
         fail_silently=False,
     )
